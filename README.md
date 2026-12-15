@@ -181,6 +181,22 @@ MIT
 
 ## Changelog
 
+### v0.9.4
+
+**Changed**
+- The corner handle of a text now changes its font size, like in Miro. Drag it and the letters get bigger or smaller, the text keeps its lines, and the opposite corner stays where it was. The style panel then shows the real size. Scaling a group of objects does the same for the texts in it.
+- Texts made by earlier versions with the corner handle are switched over the next time you resize them or change their font in the panel. They look the same and stay in place, and one Ctrl+Z still takes the change back. Until then the panel shows the size you actually see.
+- A text you add while zoomed out gets a bigger font, so it looks the usual size on screen. Your remembered text style does not change, and a size you pick in the panel while zoomed out is the size your next text gets.
+- Short words get a tight frame. An empty text shows a grey "Type something" while you type into it, instead of a wide empty box.
+- The font size field goes up to 1000, with 96, 128, 192 and 256 in the list. Clearing the field and leaving it empty changes nothing.
+
+**Fixed**
+- Scaling a group of images (for example tokens) with the group handle no longer shrinks them to almost nothing on your screen. They keep their proportions while you drag and after, and a turned image keeps its angle. Other players always saw the right size.
+- After you drag a text's side handle, its frame follows the text again when the font changes. Before, the frame could stay smaller than the text until a reload.
+- A short word you just typed no longer gets a space-wide empty tail in its frame.
+- Images stay sharp after you zoom or reload.
+- Texts saved before width modes existed wrap at 400px again, as they used to.
+
 ### v0.9.3
 
 **New**

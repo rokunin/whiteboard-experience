@@ -83,7 +83,11 @@ import { isHotkeyBlocked as _isHotkeyBlockedPure, getToolHotkeysToggleDisplay } 
 import { WbeSnapshot } from './modules/wbe-snapshot.mjs';
 
 // Text width modes: auto (fits content) vs fixed (set with a handle)
-import { widthUpdateFor, measureAutoTextWidth, textWidthStyles, applyTextWidthStyles } from './modules/text-width.mjs';
+import {
+  widthUpdateFor, measureAutoTextWidth, textWidthStyles, applyTextWidthStyles,
+  visibleTopLeft, positionKeepingTopLeft, MIN_FONT_SIZE, MAX_FONT_SIZE, scaledTextChanges, domTextMeasure, clampFontSize,
+  syncEmptyTextClass, TEXT_EMPTY_CLASS, newTextFontSize, rememberedFontSize
+} from './modules/text-width.mjs';
 // Pasted text wider than this starts with a fixed width and wraps (matches the render cap).
 const PASTED_TEXT_MAX_AUTO_WIDTH = 400;
 
@@ -3857,12 +3861,23 @@ class WhiteboardLayer {
     const style = document.createElement('style');
     style.id = 'wbe-global-styles';
     style.textContent = `
-      /* High-quality image downscaling */
-      /* Uses high-quality interpolation for better results when scaling down */
+      /* Smooth image downscaling. Only "auto": Chrome ignores "smooth" and reads
+         "-webkit-optimize-contrast" as nearest-neighbour, which made big images shrunk on the
+         board look jagged, worst after a reload (owner report 2026-10-11). */
       .wbe-canvas-image {
         image-rendering: auto;
-        image-rendering: -webkit-optimize-contrast;
-        image-rendering: smooth;
+      }
+
+      /* Empty text placeholder (wbe-text-corner-font-size, design D8): in the text's own font and
+         size, takes layout width so an empty box is as wide as the placeholder, never content.
+         After the content so the caret stays at the start; the empty line's <br> is hidden. */
+      .${TEXT_EMPTY_CLASS}::after {
+        content: "Type something";
+        color: rgba(128, 128, 128, 0.85);
+        pointer-events: none;
+      }
+      .${TEXT_EMPTY_CLASS} br {
+        display: none;
       }
       
       /* Text mode cursor - must override all child elements including inline styles */
@@ -4888,6 +4903,7 @@ class WhiteboardLayer {
             // Plain text - using textContent for safety
             textSpan.textContent = obj.text || '';
           }
+          syncEmptyTextClass(textSpan);
         }
       }
 
@@ -6282,10 +6298,13 @@ class WhiteboardText extends WhiteboardObject {
     this.textWidth = data.textWidth || null; // null = auto width, number = fixed width in px
     // 'auto': width fits the content (refitted on content/font changes, stored in textWidth so
     // every client breaks lines the same way). 'fixed': width set by a width/stretch handle.
-    // null: saved before modes existed - resolved on the first width-affecting change.
+    // null: saved before modes existed - rendered as before (with or without a stored width) and
+    // resolved on the first width-affecting change. New texts are created with 'auto' explicitly
+    // (_createTextAt, _createTextAtScreenCenter, Whiteboard.createText): a missing mode must not
+    // turn a legacy text into an unwrapped one-line auto text on load (owner report 2026-10-11).
     this.textWidthMode = data.textWidthMode === 'auto' || data.textWidthMode === 'fixed'
       ? data.textWidthMode
-      : (data.textWidth ? null : 'auto');
+      : null;
     this.lineHeight = data.lineHeight !== undefined ? data.lineHeight : 1.2; // Default line-height
     this.scale = data.scale !== undefined ? data.scale : 1;
     this.rotation = data.rotation || 0;
@@ -6420,7 +6439,6 @@ class WhiteboardText extends WhiteboardObject {
             font-style: ${this.fontStyle};
             text-align: ${this.textAlign};
             user-select: none;
-            min-width: 100px;
             min-height: 1em; /* keeps an empty text clickable; em follows later font size changes */
             ${widthStyle}
             overflow-wrap: normal;
@@ -6468,6 +6486,8 @@ class WhiteboardText extends WhiteboardObject {
             caret-color: currentColor;
             min-height: 1em;
         `;
+    // An empty text shows a grey placeholder instead of a minimum width (design D8).
+    syncEmptyTextClass(textSpan);
     textElement.appendChild(textSpan);
     // Width and wrapping per width mode (text-width.mjs); overrides the base cssText above.
     applyTextWidthStyles(textElement, this, false);
@@ -6475,6 +6495,7 @@ class WhiteboardText extends WhiteboardObject {
     // Input handler to update outline and handle on text size change
     // Use Registry update to trigger Layer update (architecture intact)
     textSpan.addEventListener('input', () => {
+      syncEmptyTextClass(textSpan);
       if (textSpan.contentEditable === "true" && this.selected) {
         // Trigger Registry update to update outline and handle via Layer
         // This maintains architecture: Entity -> Registry -> Layer -> DOM
@@ -6970,8 +6991,11 @@ class WhiteboardImage extends WhiteboardObject {
             z-index: ${zIndex};
             filter: ${shadowRgba ? `drop-shadow(${shadowOffsetX}px ${shadowOffsetY}px 8px ${shadowRgba})` : 'none'};
             pointer-events: ${pointerEvents};
-            will-change: transform;
         `;
+    // No "will-change: transform" here: it made Chrome rasterize each image once at the board
+    // zoom of the moment and stretch that bitmap on every later zoom, so images (big ones shrunk
+    // on the board most of all) went blurry and blocky, worst after a reload (owner 2026-10-11).
+    // Images move with left/top, not transform, so the hint bought nothing.
 
     // Image wrapper for clipping by border-radius (overflow: hidden + border-radius)
     // Needed to clip the image by border-radius so the image does not overflow the rounding
@@ -7999,6 +8023,10 @@ class TextStylingPanelView {
     wrapper.appendChild(dropdown);
     wrapper.appendChild(input);
     
+    // The value last set from outside or applied through onChange; what an emptied field goes
+    // back to (typing only previews in the field, see the "input" handler).
+    let committed = Number(value);
+
     // Sync functions
     const updateValue = (v) => {
       const numVal = Number(v);
@@ -8029,14 +8057,22 @@ class TextStylingPanelView {
     
     dropdown.addEventListener("change", (e) => {
       const val = Number(e.target.value);
+      committed = val;
       updateValue(val);
       triggerChange(val);
     });
     
     input.addEventListener("change", (e) => {
+      // An emptied field (a number input also reports text it cannot read as empty) is not a
+      // value: Number('') is 0, which the clamp would turn into the minimum (a 1px font).
+      if (String(e.target.value).trim() === '' || !Number.isFinite(Number(e.target.value))) {
+        updateValue(committed);
+        return;
+      }
       let val = Number(e.target.value);
       val = Math.max(min, Math.min(max, val)); // Clamp
       val = Math.round(val / step) * step; // Snap to step
+      committed = val;
       updateValue(val);
       triggerChange(val);
     });
@@ -8052,7 +8088,7 @@ class TextStylingPanelView {
       wrapper,
       dropdown,
       input,
-      update: updateValue,
+      update: (v) => { committed = Number(v); updateValue(v); },
       getValue: () => Number(input.value)
     };
   }
@@ -8345,21 +8381,39 @@ class TextStylingController {
     this._updateLastTextStyle({ backgroundColor: hex, backgroundColorOpacity: opacity });
   }
   handleFontChange(fontFamily, fontSize, fontWeight, fontStyle) {
+    const obj = this.registry.get(this.textId);
+    const textElement = this.layer?.getTextElement(this.textId);
+    // A text saved with `scale` is converted in the same update (wbe-text-corner-font-size, D6):
+    // the panel shows and sets its visible size, so fold the scale into the font, the inline
+    // sizes and a fixed width first, then apply the new font with `scale` 1.
+    // The position goes with it (_scaledTextConversion): a scaled text is drawn around its centre,
+    // so without a new x, y the converted text would jump right and down.
+    const conversion = obj && obj.scale > 0 && obj.scale !== 1 && textElement
+      ? (window.Whiteboard?.interaction?._scaledTextConversion?.(obj)
+        ?? scaledTextChanges(obj, 1, domTextMeasure(textElement, obj.lineHeight ?? 1.2)))
+      : {};
     // An auto-width text refits to the new font in the same update (one undo step); a
     // fixed-width text keeps its width and wraps.
     const widthChanges = widthUpdateFor(
-      this.registry.get(this.textId),
-      this.layer?.getTextElement(this.textId),
-      { fontFamily, fontSize, fontWeight, fontStyle }
+      { ...obj, ...conversion },
+      textElement,
+      { fontFamily, fontSize, fontWeight, fontStyle, ...(conversion.text !== undefined ? { html: conversion.text } : {}) }
     );
     this.registry.update(this.textId, {
+      ...conversion,
       fontFamily,
       fontSize,
       fontWeight,
       fontStyle,
       ...widthChanges
     }, 'local');
-    this._updateLastTextStyle({ fontFamily, fontSize, fontWeight, fontStyle });
+    // The remembered size is a size on screen (text-width.mjs, rememberedFontSize).
+    this._updateLastTextStyle({
+      fontFamily,
+      fontSize: rememberedFontSize(fontSize, canvas?.stage?.scale?.x || 1),
+      fontWeight,
+      fontStyle
+    });
   }
   handleAlignmentChange(textAlign) {
     this.registry.update(this.textId, {
@@ -8726,26 +8780,22 @@ class TextSubpanel {
     fontSizeLabel.style.cssText = "font-size: 12px; color: #555; white-space: nowrap;";
     fontSizeGroup.appendChild(fontSizeLabel);
     const {
-      wrapper: fontSizeRow,
-      input: fontSizeInput,
-      update: updateFontSizeLabel
+      wrapper: fontSizeRow
     } = this.uiHelpers.createDropdownInput(currentFontSize, {
-      min: 8,
-      max: 72,
+      // The corner handle can make any size in this range (wbe-text-corner-font-size, D9).
+      min: MIN_FONT_SIZE,
+      max: MAX_FONT_SIZE,
       step: 1,
       format: v => `${Math.round(v)}px`,
-      presetValues: [8, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72],
+      presetValues: [8, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72, 96, 128, 192, 256],
       onChange: (fontSize) => {
         applyFontSizeSelection(fontSize);
       }
     });
     fontSizeGroup.appendChild(fontSizeRow);
-    fontSizeInput.addEventListener("change", () => {
-      updateFontSizeLabel(Number(fontSizeInput.value));
-    });
-    fontSizeInput.addEventListener("input", () => {
-      updateFontSizeLabel(Number(fontSizeInput.value));
-    });
+    // No extra listeners on the field: createDropdownInput keeps the field and the list in step.
+    // An "input" echo here used to write Number('') = 0 into a field the user had just emptied,
+    // and leaving the field then clamped that 0 to the smallest size.
     
     // Line height control
     let currentLineHeight = this.stylingData.lineHeight !== undefined ? this.stylingData.lineHeight : 1.2;
@@ -9157,7 +9207,8 @@ class TextStylingPanel {
         const textSubpanel = new TextSubpanel(this.controller, {
           textColor: textColorInfo,
           fontFamily: obj.fontFamily || DEFAULT_FONT_FAMILY,
-          fontSize: obj.fontSize || DEFAULT_FONT_SIZE,
+          // A text saved with `scale` shows its visible size (design D6).
+          fontSize: Math.round((obj.fontSize || DEFAULT_FONT_SIZE) * (obj.scale > 0 ? obj.scale : 1)),
           fontWeight: obj.fontWeight || DEFAULT_FONT_WEIGHT,
           fontStyle: obj.fontStyle || DEFAULT_FONT_STYLE,
           textAlign: obj.textAlign || DEFAULT_TEXT_ALIGN,
@@ -12588,10 +12639,18 @@ class MassSelectionController {
       // Update DOM directly (no Registry during operation)
       const container = this.layer?.getObjectContainer(id);
       if (container) {
-        container.style.left = `${newValues.x}px`;
-        container.style.top = `${newValues.y}px`;
-        if (newValues.scale !== undefined) {
-          container.style.transform = `scale(${newValues.scale})`;
+        const usesTransform = obj.usesTransformScale?.() ?? true;
+        if (newValues.scale !== undefined && !usesTransform && this.layer?._updateDOMDuringScaleResize) {
+          // Images scale by their size, not by a transform (an extra scale() shrank a token
+          // stored at scale 0.1 a second time, and it stayed that way after release). Same
+          // preview as the single-image corner resize: size, crop offset and rotation.
+          this.layer._updateDOMDuringScaleResize(id, obj, newValues.scale, newValues.x, newValues.y);
+        } else {
+          container.style.left = `${newValues.x}px`;
+          container.style.top = `${newValues.y}px`;
+          if (newValues.scale !== undefined) {
+            container.style.transform = `scale(${newValues.scale}) rotate(${obj.rotation || 0}deg)`;
+          }
         }
       }
     }
@@ -12606,27 +12665,63 @@ class MassSelectionController {
   endGroupScale() {
     if (!this.isScaling) return;
 
-    const { currentValues } = this.scaleState || {};
-    
+    const { currentValues, startData } = this.scaleState || {};
+
     this.isScaling = false;
-    
+
     // Commit final values to Registry (batch for undo)
     if (currentValues && currentValues.size > 0) {
       if (window.Whiteboard?.undoRedo) {
         window.Whiteboard.undoRedo.startBatch();
       }
-      
-      for (const [id, values] of currentValues) {
-        this.registry.update(id, values, 'local');
-      }
-      
-      if (window.Whiteboard?.undoRedo) {
-        window.Whiteboard.undoRedo.endBatch();
+
+      try {
+        for (const [id, values] of currentValues) {
+          const obj = this.registry.get(id);
+          const start = startData?.get(id);
+          if (obj?.type === 'text' && start && values.scale !== undefined) {
+            this._commitGroupScaledText(obj, values, start);
+          } else {
+            this.registry.update(id, values, 'local');
+          }
+        }
+      } finally {
+        // Always close the batch: an open one would swallow every later change into it.
+        if (window.Whiteboard?.undoRedo) {
+          window.Whiteboard.undoRedo.endBatch();
+        }
       }
     }
     
     this.scaleState = null;
     FoundryAPIAdapter.enableMassSelect();
+  }
+
+  /**
+   * Group scale of a text (openspec change wbe-text-corner-font-size, design D5): the text gets
+   * a font and width instead of a `scale`, centred where the preview put its visual centre.
+   * @param {object} obj  the text
+   * @param {{x: number, y: number, scale: number}} values  the preview's position and scale
+   * @param {{scale: number, width: number, height: number}} start  from startGroupScale
+   */
+  _commitGroupScaledText(obj, values, start) {
+    const im = this.interactionManager;
+    const factor = start.scale > 0 ? values.scale / start.scale : 1;
+    const scaled = im?._scaledTextResize(obj, factor);
+    if (!scaled) {
+      this.registry.update(obj.id, values, 'local');
+      return;
+    }
+    // The container is drawn scaled around its centre, so the preview's visual centre is the
+    // start-size box centred at (values.x, values.y).
+    const centerX = values.x + start.width / 2;
+    const centerY = values.y + start.height / 2;
+    this.registry.update(obj.id, {
+      ...scaled.changes,
+      x: centerX - scaled.size.width / 2,
+      y: centerY - scaled.size.height / 2
+    }, 'local');
+    im._settleScaledText(obj.id);
   }
 
   /**
@@ -16087,13 +16182,24 @@ class InteractionManager {
     if (Object.keys(updates).length > 0) {
       this.registry.update(id, updates, 'local');
     }
-    
+
+    // The drag preview sized a text's container in px (_updateDOMDuringStretch). A text
+    // container sizes to its text element (`width: max-content`, as rendered), so give that back;
+    // otherwise later font or width changes leave the container, and the selection frame, stale.
+    if (isText) {
+      const container = document.getElementById(id);
+      if (container) {
+        container.style.width = 'max-content';
+        container.style.height = '';
+      }
+    }
+
     // Update selection overlay with final dimensions
     this.layer?.updateSelectionOverlay();
-    
+
     // Reset cursor
     this.layer?.applyBoardCursor('');
-    
+
     // Show panel if object is still selected
     if (this.selectedId === id) {
       const selectedObj = this.registry.get(id);
@@ -16154,6 +16260,33 @@ class InteractionManager {
       startDimsTop: crop.top * startScale
     };
 
+    // A text resizes by its font from the visible top-left corner (openspec change
+    // wbe-text-corner-font-size, design D2/D4/D5). The transform origin stays at the centre, so
+    // rotation is untouched; the corner is kept by moving the container instead.
+    if (obj.type === 'text') {
+      const container = document.getElementById(id);
+      const width = container?.offsetWidth || 0;
+      const height = container?.offsetHeight || 0;
+      const rotation = obj.rotation || 0;
+      const anchor = visibleTopLeft({ x: obj.x, y: obj.y, width, height, scale: startScale, rotation });
+      const visibleWidth = Math.max(1, width * startScale);
+      // The handle sits a little outside the corner. Keep the grab point's offset from the right
+      // edge (along the text's x axis), so there is no jump at grab and the handle stays under
+      // the pointer: visible width = pointer distance from the anchor - grabOffset.
+      const grabOffset = this._textAxisDistance(this._clientToBoard(e), anchor, rotation) - visibleWidth;
+      this.scaleResizeState.text = {
+        width,
+        height,
+        rotation,
+        visibleWidth,
+        anchor,
+        grabOffset,
+        effectiveFont: (obj.fontSize > 0 ? obj.fontSize : 16) * startScale,
+        x: obj.x,
+        y: obj.y
+      };
+    }
+
     // Change cursor
     this.layer?.applyBoardCursor('nwse-resize');
   }
@@ -16168,7 +16301,12 @@ class InteractionManager {
     // Use different constants for texts and images due to different scaling mechanisms
     const obj = this.registry.get(id);
     if (!obj) return;
-    
+
+    if (this.scaleResizeState.text) {
+      this._updateTextCornerResize(e, obj);
+      return;
+    }
+
     // Use text sensitivity for text, image sensitivity for everything else (images, cards, etc.)
     const baseSensitivity = obj.type === 'text' 
       ? InteractionManager.SCALE_SENSITIVITY_TEXT 
@@ -16212,11 +16350,141 @@ class InteractionManager {
     // Store in scaleResizeState for final update
     this.scaleResizeState.currentScale = clampedScale;
   }
+
+  /**
+   * Corner resize preview of a text (design D2/D4): the factor follows the pointer along the
+   * text's x axis, is clamped so the font stays in [1, 1000], and the visible top-left corner
+   * stays put. Only the DOM changes here; the registry is updated once at release.
+   */
+  _updateTextCornerResize(e, obj) {
+    const state = this.scaleResizeState;
+    const { width, height, rotation, anchor, visibleWidth, grabOffset, effectiveFont } = state.text;
+    const distance = this._textAxisDistance(this._clientToBoard(e), anchor, rotation);
+    const wanted = (distance - grabOffset) / visibleWidth;
+    const factor = Math.max(MIN_FONT_SIZE / effectiveFont, Math.min(MAX_FONT_SIZE / effectiveFont, wanted));
+    const scale = state.startScale * factor;
+    const position = positionKeepingTopLeft(anchor, { width, height, scale, rotation });
+
+    if (this.layer) {
+      this.layer._updateDOMDuringScaleResize(state.id, obj, scale, position.x, position.y);
+      this.layer.updateSelectionOverlay(scale);
+    }
+    state.currentScale = scale;
+    state.text.x = position.x;
+    state.text.y = position.y;
+  }
+
+  /** Board (layer) coordinates of a pointer event, as _createObjectAt converts them. */
+  _clientToBoard(e) {
+    const t = canvas.stage.worldTransform;
+    const det = t.a * t.d - t.b * t.c;
+    return {
+      x: (t.d * (e.clientX - t.tx) - t.c * (e.clientY - t.ty)) / det,
+      y: (t.a * (e.clientY - t.ty) - t.b * (e.clientX - t.tx)) / det
+    };
+  }
+
+  /**
+   * Release of a text's corner resize (design D2/D5): one registry update with the new font,
+   * width and inline sizes (scaledTextChanges, which also folds in an old `scale`), and the
+   * position that keeps the visible top-left corner where it was. `lastTextStyle` is untouched.
+   * @param {object} obj  the text as it was during the drag
+   * @param {number} factor  visible size at release over visible size at grab
+   * @param {object} textResize  scaleResizeState.text
+   */
+  _commitTextCornerResize(obj, factor, textResize) {
+    const scaled = this._scaledTextResize(obj, factor);
+    if (!scaled) return;
+    const position = positionKeepingTopLeft(textResize.anchor, { ...scaled.size, scale: 1, rotation: textResize.rotation });
+    this.registry.update(obj.id, { ...scaled.changes, x: position.x, y: position.y }, 'local');
+    this._settleScaledText(obj.id);
+    this.layer?.updateSelectionOverlay();
+  }
+
+  /**
+   * Font, width and markup changes that make a text `factor` times its visible size (with an old
+   * `scale` folded in, scaledTextChanges), plus the unscaled container size it will have.
+   * Shared by the corner resize and the group scale. Null when the text is not in the DOM.
+   * @returns {{changes: object, size: {width: number, height: number}} | null}
+   */
+  _scaledTextResize(obj, factor) {
+    const container = document.getElementById(obj.id);
+    const textElement = this.layer?.getTextElement(obj.id);
+    if (!container || !textElement) return null;
+
+    // A text container sizes to its text (`width: max-content`, as rendered); a px width left by
+    // an older drag would keep the old size after the font changes.
+    container.style.width = 'max-content';
+    container.style.height = '';
+
+    const changes = scaledTextChanges(obj, factor, domTextMeasure(textElement, obj.lineHeight ?? 1.2));
+    const size = this._measureTextContainer(container, textElement, { ...obj, ...changes }, changes.text);
+    return { changes, size };
+  }
+
+  /**
+   * Changes that turn a text saved with `scale` into the same-looking text at `scale` 1 (design
+   * D6), position included: its visible top-left corner stays where it is, as in a corner resize.
+   * For the panel, which then applies its own font change on top. Null when the text is not in
+   * the DOM.
+   */
+  _scaledTextConversion(obj) {
+    const container = document.getElementById(obj.id);
+    if (!container) return null;
+    const rotation = obj.rotation || 0;
+    // Before _scaledTextResize, which may reset a stale px width of the container.
+    const anchor = visibleTopLeft({
+      x: obj.x, y: obj.y, width: container.offsetWidth, height: container.offsetHeight,
+      scale: obj.scale, rotation
+    });
+    const scaled = this._scaledTextResize(obj, 1);
+    if (!scaled) return null;
+    const position = positionKeepingTopLeft(anchor, { ...scaled.size, scale: 1, rotation });
+    return { ...scaled.changes, x: position.x, y: position.y };
+  }
+
+  /** After a text's resize is committed: drop the preview's scale transform, which an update
+   * without a `scale` change does not touch, and put its rotation back. */
+  _settleScaledText(id) {
+    const container = document.getElementById(id);
+    const updated = this.registry.get(id);
+    if (container && updated) updated.applyScaleTransform(container, updated.scale ?? 1);
+  }
+
+  /**
+   * Unscaled size the text's container will have with the given font, width and markup,
+   * measured on an offscreen clone so the live element is not reflowed.
+   */
+  _measureTextContainer(container, textElement, next, html) {
+    const clone = container.cloneNode(true);
+    clone.removeAttribute('id');
+    Object.assign(clone.style, { position: 'absolute', left: '-99999px', top: '0', visibility: 'hidden', transform: 'none' });
+    const text = clone.querySelector('.wbe-canvas-text');
+    if (text) {
+      text.style.fontSize = `${next.fontSize}px`;
+      applyTextWidthStyles(text, next);
+      const span = text.querySelector('.wbe-text-background-span');
+      if (span && html !== undefined) span.innerHTML = html;
+    }
+    // Inside the layer so layer-scoped CSS applies; offsetWidth ignores the layer transform.
+    (container.parentNode || document.body).appendChild(clone);
+    const size = { width: clone.offsetWidth, height: clone.offsetHeight };
+    clone.remove();
+    return size;
+  }
+
+  /** Signed distance from `anchor` to `point` along an x axis rotated by `rotation` degrees. */
+  _textAxisDistance(point, anchor, rotation) {
+    const rad = (rotation * Math.PI) / 180;
+    return (point.x - anchor.x) * Math.cos(rad) + (point.y - anchor.y) * Math.sin(rad);
+  }
   _endScaleResize() {
     if (!this.scaleResizeState) return;
     const {
       id,
-      currentScale
+      currentScale,
+      startScale,
+      text: textResize
     } = this.scaleResizeState;
 
     // 🔍 SCALE DEBUG: Log UI resize completion
@@ -16241,15 +16509,18 @@ class InteractionManager {
     const updateData = {};
     let needsUpdate = false;
 
-    // CRITICAL: Always update scale in Registry after resize
-    // During resize, only DOM is updated (not Registry) for performance
-    // So we MUST sync Registry with final scale here
-    if (currentScale !== undefined) {
+    if (textResize) {
+      // A text commits its font and width, scale 1 (design D2/D5).
+      if (currentScale !== undefined && obj) this._commitTextCornerResize(obj, currentScale / startScale, textResize);
+    } else if (currentScale !== undefined) {
+      // CRITICAL: Always update scale in Registry after resize
+      // During resize, only DOM is updated (not Registry) for performance
+      // So we MUST sync Registry with final scale here
       updateData.scale = currentScale;
       needsUpdate = true;
     }
 
-    if (currentScale !== undefined && this.layer) {
+    if (!textResize && currentScale !== undefined && this.layer) {
       // Polymorphic approach: only texts have textWidth, so check via canEdit
       if (obj && obj.canEdit && obj.canEdit()) {
         const textElement = this.layer.getTextElement(id);
@@ -16451,18 +16722,24 @@ class InteractionManager {
    */
   _createTextAt(screenX, screenY, autoEdit = false) {
     // Use last text style for new text objects
-    // Scale inversely to canvas zoom so text appears same size on screen
-    // At zoom out (scale < 1): enlarge text so it's visible
-    // At zoom in (scale >= 1): keep scale=1, don't shrink text
-    const canvasScale = canvas?.stage?.scale?.x || 1;
-    const objectScale = Math.max(1, 1 / canvasScale);
-    
     return this._createObjectAt('text', screenX, screenY, {
       text: "",
       autoEdit,
       ...this.lastTextStyle,
-      scale: objectScale  // Must be after lastTextStyle to override any saved scale
+      textWidthMode: 'auto',
+      ...this._newTextSize()  // Must be after lastTextStyle to override its size
     });
+  }
+
+  /**
+   * Font size and scale of a new text (wbe-text-corner-font-size, design D7). On a zoomed-out
+   * board the last used size is divided by the zoom so the text looks that size on screen; at
+   * zoom 1 or more it keeps the last used size. Always `scale` 1; `lastTextStyle` is not changed.
+   */
+  _newTextSize() {
+    const canvasScale = canvas?.stage?.scale?.x || 1;
+    const lastSize = this.lastTextStyle?.fontSize || DEFAULT_FONT_SIZE;
+    return { fontSize: newTextFontSize(lastSize, canvasScale), scale: 1 };
   }
 
   /**
@@ -16481,15 +16758,12 @@ class InteractionManager {
     const centerX = window.innerWidth / 2;
     const centerY = window.innerHeight / 2;
     
-    // Scale inversely to canvas zoom
-    const canvasScale = canvas?.stage?.scale?.x || 1;
-    const objectScale = Math.max(1, 1 / canvasScale);
-    
     // Create text with placeholder
     const obj = this._createObjectAt('text', centerX, centerY, {
       text: "Double click to edit",
       ...this.lastTextStyle,
-      scale: objectScale
+      textWidthMode: 'auto',
+      ...this._newTextSize()
     });
     
     // Object is already selected by _createObjectAt
@@ -16817,7 +17091,12 @@ class InteractionManager {
         // clients. An auto-width text stores its fitted width for the new content; a
         // fixed-width text (set with a handle) keeps its width. A text saved before width
         // modes existed gets its mode here (text-width.mjs, resolveTextWidthMode).
-        const updateData = { text: newText, ...widthUpdateFor(obj, textElement) };
+        // Measure the content being saved, not the edited DOM: a new text starts with a blank the
+        // saved text drops, and measuring it left a tail of one space on every short word.
+        const savedMarkup = /<[a-z][\s\S]*>/i.test(newText)
+          ? newText
+          : newText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const updateData = { text: newText, ...widthUpdateFor(obj, textElement, { html: savedMarkup }) };
         
         // UNDO-REDO: Clear editingId BEFORE update so UndoRedoManager records this change
         if (this.editingId === id) {
@@ -19969,7 +20248,7 @@ class Whiteboard {
     }
     
     // Build object data
-    const objData = { text, x, y };
+    const objData = { text, x, y, textWidthMode: 'auto' };
     
     // Apply "create objects as hidden" setting (GM only)
     // Players CANNOT create hidden objects
